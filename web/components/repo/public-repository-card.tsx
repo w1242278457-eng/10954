@@ -11,6 +11,7 @@ import type {
   RepositorySourceType,
   RepositoryStatus,
 } from "@/types/repository";
+import type { SearchHitSnippet } from "@/lib/utils";
 import {
   Clock,
   Loader2,
@@ -22,8 +23,10 @@ import {
   Bell,
   Star,
   GitFork,
+  FileText,
+  MoreHorizontal,
 } from "lucide-react";
-import { cn } from "@/lib/utils";
+import { cn, highlightText, generateRepositorySearchSnippets } from "@/lib/utils";
 import { buildRepoBasePath } from "@/lib/repo-route";
 import { addBookmark, removeBookmark, getBookmarkStatus } from "@/lib/bookmark-api";
 import { addSubscription, removeSubscription, getSubscriptionStatus } from "@/lib/subscription-api";
@@ -90,9 +93,11 @@ function getSourceTypeLabelKey(sourceType: RepositorySourceType) {
 
 interface PublicRepositoryCardProps {
   repository: RepositoryItemResponse;
+  keyword?: string;
+  searchSnippets?: SearchHitSnippet[][];
 }
 
-export function PublicRepositoryCard({ repository }: PublicRepositoryCardProps) {
+export function PublicRepositoryCard({ repository, keyword, searchSnippets }: PublicRepositoryCardProps) {
   const t = useTranslations();
   const { user } = useAuth();
   const createdDate = new Date(repository.createdAt).toLocaleDateString();
@@ -102,6 +107,17 @@ export function PublicRepositoryCard({ repository }: PublicRepositoryCardProps) 
   const [isSubscribed, setIsSubscribed] = useState(false);
   const [bookmarkLoading, setBookmarkLoading] = useState(false);
   const [subscribeLoading, setSubscribeLoading] = useState(false);
+
+  const effectiveSnippets = searchSnippets && searchSnippets.length > 0
+    ? searchSnippets
+    : (keyword && keyword.trim().length > 0
+        ? generateRepositorySearchSnippets({
+            orgName: repository.orgName,
+            repoName: repository.repoName,
+            sourceLocation: repository.sourceLocation || repository.gitUrl,
+            primaryLanguage: repository.primaryLanguage,
+          }, keyword)
+        : []);
 
   // 获取收藏和订阅状态
   useEffect(() => {
@@ -169,16 +185,86 @@ export function PublicRepositoryCard({ repository }: PublicRepositoryCardProps) 
     }
   }, [user, repository.id, isSubscribed, subscribeLoading, t]);
 
+  function HighlightedText({ text, searchKeyword }: { text: string; searchKeyword?: string }) {
+    if (!searchKeyword?.trim()) {
+      return <span>{text}</span>;
+    }
+
+    const parts = highlightText(text, searchKeyword);
+
+    return (
+      <span>
+        {parts.map((part, index) => (
+          part.isHighlighted ? (
+            <mark
+              key={index}
+              className="bg-yellow-200 dark:bg-yellow-800/50 text-foreground px-0.5 rounded font-medium"
+            >
+              {part.text}
+            </mark>
+          ) : (
+            <span key={index}>{part.text}</span>
+          )
+        ))}
+      </span>
+    );
+  }
+
+  function SearchSnippets({ snippets }: { snippets: SearchHitSnippet[][] }) {
+    if (!snippets || snippets.length === 0) {
+      return null;
+    }
+
+    return (
+      <div className="mt-2 space-y-2">
+        {snippets.slice(0, 3).map((snippet, snippetIndex) => (
+          <div
+            key={snippetIndex}
+            className="flex items-start gap-2 text-sm text-muted-foreground bg-muted/30 rounded-md p-2"
+          >
+            <FileText className="h-3.5 w-3.5 mt-0.5 shrink-0 text-muted-foreground/70" />
+            <div className="min-w-0">
+              <span className="text-xs text-muted-foreground/70 mr-1">
+                {snippetIndex > 0 && "…"}
+              </span>
+              {snippet.map((part, partIndex) => (
+                part.isHighlighted ? (
+                  <mark
+                    key={partIndex}
+                    className="bg-yellow-200 dark:bg-yellow-800/50 text-foreground px-0.5 rounded font-medium"
+                  >
+                    {part.text}
+                  </mark>
+                ) : (
+                  <span key={partIndex}>{part.text}</span>
+                )
+              ))}
+              <span className="text-xs text-muted-foreground/70 ml-1">…</span>
+            </div>
+          </div>
+        ))}
+      </div>
+    );
+  }
+
+  const hasSearchContext = keyword && (keyword.trim().length > 0 || effectiveSnippets.length > 0);
+
   return (
     <Link href={wikiUrl}>
-      <Card className="h-full transition-all hover:shadow-md hover:border-primary/50 cursor-pointer">
+      <Card className={cn(
+        "h-full transition-all hover:shadow-md hover:border-primary/50 cursor-pointer",
+        hasSearchContext && "hover:shadow-lg"
+      )}>
         <CardContent className="p-4">
           <div className="flex flex-col gap-3">
             <div className="flex items-center justify-between gap-2">
               <div className="flex items-center gap-2 min-w-0">
                 <GitBranch className="h-4 w-4 text-muted-foreground shrink-0" />
                 <h3 className="font-medium truncate">
-                  {repository.orgName}/{repository.repoName}
+                  <HighlightedText
+                    text={`${repository.orgName}/${repository.repoName}`}
+                    searchKeyword={keyword}
+                  />
                 </h3>
               </div>
               <StatusBadge status={repository.statusName} />
@@ -191,6 +277,11 @@ export function PublicRepositoryCard({ repository }: PublicRepositoryCardProps) 
                 {repository.sourceLocation || repository.gitUrl}
               </p>
             </div>
+
+            {effectiveSnippets.length > 0 && (
+              <SearchSnippets snippets={effectiveSnippets} />
+            )}
+
             <div className="flex items-center justify-between">
               <div className="flex items-center gap-3 text-xs text-muted-foreground">
                 <div className="flex items-center gap-1">
@@ -210,7 +301,6 @@ export function PublicRepositoryCard({ repository }: PublicRepositoryCardProps) 
                   </div>
                 )}
               </div>
-              {/* 收藏和订阅按钮 - 仅登录用户可见 */}
               {user && (
                 <div className="flex items-center gap-1">
                   <Button
