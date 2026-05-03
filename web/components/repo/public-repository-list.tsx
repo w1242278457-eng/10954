@@ -171,7 +171,7 @@ export function PublicRepositoryList({ keyword, className }: PublicRepositoryLis
         <>
           <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
             {repositories.map((repo) => (
-              <PublicRepositoryCard key={repo.id} repository={repo} />
+              <PublicRepositoryCard key={repo.id} repository={repo} keyword={keyword} />
             ))}
           </div>
 
