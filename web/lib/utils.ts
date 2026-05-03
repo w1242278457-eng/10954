@@ -19,12 +19,60 @@ const CONTEXT_WORDS_BEFORE = 5;
 const CONTEXT_WORDS_AFTER = 10;
 const MAX_SNIPPETS_PER_DOC = 3;
 
+const SENTENCE_BOUNDARIES = ['.', '!', '?', '。', '！', '？', '；', ';', '\n', '\r'];
+const PARAGRAPH_BOUNDARIES = ['\n\n', '\r\n\r\n', '\r\r'];
+
 function escapeRegExp(string: string): string {
   return string.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
-function splitIntoWords(text: string): string[] {
+function splitIntoWordsAndWhitespace(text: string): string[] {
   return text.split(/(\s+)/).filter(Boolean);
+}
+
+function splitIntoSentences(text: string): string[] {
+  const sentences: string[] = [];
+  let current = '';
+  
+  for (let i = 0; i < text.length; i++) {
+    const char = text[i];
+    current += char;
+    
+    if (SENTENCE_BOUNDARIES.includes(char)) {
+      if (current.trim()) {
+        sentences.push(current);
+      }
+      current = '';
+    }
+  }
+  
+  if (current.trim()) {
+    sentences.push(current);
+  }
+  
+  return sentences;
+}
+
+function findNearestSentenceBoundary(
+  text: string,
+  startIndex: number,
+  direction: 'forward' | 'backward'
+): number {
+  if (direction === 'backward') {
+    for (let i = startIndex; i >= 0; i--) {
+      if (SENTENCE_BOUNDARIES.includes(text[i])) {
+        return i + 1;
+      }
+    }
+    return 0;
+  } else {
+    for (let i = startIndex; i < text.length; i++) {
+      if (SENTENCE_BOUNDARIES.includes(text[i])) {
+        return i;
+      }
+    }
+    return text.length;
+  }
 }
 
 function normalizeTextForSearch(text: string): string {
@@ -32,6 +80,35 @@ function normalizeTextForSearch(text: string): string {
     .replace(/[#*`\[\]()\\]/g, " ")
     .replace(/\s+/g, " ")
     .trim();
+}
+
+function buildKeywordPattern(keywords: string[], useWordBoundary: boolean = false): string {
+  if (useWordBoundary) {
+    return keywords.map(k => `\\b${escapeRegExp(k)}\\b`).join("|");
+  }
+  return keywords.map(k => `(${escapeRegExp(k)})`).join("|");
+}
+
+interface TextMatch {
+  index: number;
+  length: number;
+  matchedText: string;
+}
+
+function findAllMatches(text: string, pattern: string): TextMatch[] {
+  const matches: TextMatch[] = [];
+  const regex = new RegExp(pattern, "gi");
+  let match;
+  
+  while ((match = regex.exec(text)) !== null) {
+    matches.push({
+      index: match.index,
+      length: match[0].length,
+      matchedText: match[0],
+    });
+  }
+  
+  return matches;
 }
 
 export function extractHitSnippets(
@@ -44,93 +121,46 @@ export function extractHitSnippets(
     return [];
   }
 
-  const normalizedContent = normalizeTextForSearch(content);
   const keywords = keyword.trim().split(/\s+/).filter(Boolean);
-  
   if (keywords.length === 0) {
     return [];
   }
 
-  const pattern = useWordBoundary 
-    ? keywords.map(k => `\\b${escapeRegExp(k)}\\b`).join("|")
-    : keywords.map(k => `(${escapeRegExp(k)})`).join("|");
-  const regex = new RegExp(pattern, "gi");
+  const pattern = buildKeywordPattern(keywords, useWordBoundary);
+  const matches = findAllMatches(content, pattern);
   
-  const words = splitIntoWords(normalizedContent);
+  if (matches.length === 0) {
+    return [];
+  }
+
   const results: SearchHitSnippet[][] = [];
   const usedRanges: [number, number][] = [];
-
-  let match;
-  const matches: { index: number; length: number }[] = [];
-  
-  while ((match = regex.exec(normalizedContent)) !== null) {
-    matches.push({ index: match.index, length: match[0].length });
-  }
 
   for (const match of matches) {
     if (results.length >= maxSnippets) break;
 
-    let charCount = 0;
-    let matchStartWordIndex = -1;
-    let matchEndWordIndex = -1;
-
-    for (let i = 0; i < words.length; i++) {
-      const wordStart = charCount;
-      const wordEnd = charCount + words[i].length;
-      
-      if (match.index >= wordStart && match.index < wordEnd) {
-        matchStartWordIndex = i;
-      }
-      if (match.index + match.length > wordStart && match.index + match.length <= wordEnd) {
-        matchEndWordIndex = i;
-      }
-      
-      charCount = wordEnd;
-    }
-
-    if (matchStartWordIndex === -1) continue;
-    if (matchEndWordIndex === -1) matchEndWordIndex = matchStartWordIndex;
-
     const isOverlapping = usedRanges.some(([start, end]) => 
-      !(matchEndWordIndex < start || matchStartWordIndex > end)
+      !(match.index + match.length <= start || match.index >= end)
     );
     
     if (isOverlapping) continue;
 
-    const snippetStart = Math.max(0, matchStartWordIndex - CONTEXT_WORDS_BEFORE);
-    const snippetEnd = Math.min(words.length - 1, matchEndWordIndex + CONTEXT_WORDS_AFTER);
+    let snippetStart = Math.max(0, match.index - 50);
+    let snippetEnd = Math.min(content.length, match.index + match.length + 100);
+
+    snippetStart = findNearestSentenceBoundary(content, snippetStart, 'forward');
+    snippetEnd = findNearestSentenceBoundary(content, snippetEnd, 'backward') + 1;
+
+    if (snippetEnd - snippetStart < 20) {
+      snippetStart = Math.max(0, match.index - 50);
+      snippetEnd = Math.min(content.length, match.index + match.length + 100);
+    }
 
     usedRanges.push([snippetStart, snippetEnd]);
 
-    const snippetWords = words.slice(snippetStart, snippetEnd + 1);
-    const snippetText = snippetWords.join("");
+    const snippetText = content.slice(snippetStart, snippetEnd);
 
-    const highlightedSnippet: SearchHitSnippet[] = [];
-    let lastIndex = 0;
-
-    const snippetRegex = new RegExp(pattern, "gi");
-    let snippetMatch;
-
-    while ((snippetMatch = snippetRegex.exec(snippetText)) !== null) {
-      if (snippetMatch.index > lastIndex) {
-        highlightedSnippet.push({
-          text: snippetText.slice(lastIndex, snippetMatch.index),
-          isHighlighted: false,
-        });
-      }
-      highlightedSnippet.push({
-        text: snippetMatch[0],
-        isHighlighted: true,
-      });
-      lastIndex = snippetMatch.index + snippetMatch[0].length;
-    }
-
-    if (lastIndex < snippetText.length) {
-      highlightedSnippet.push({
-        text: snippetText.slice(lastIndex),
-        isHighlighted: false,
-      });
-    }
+    const highlightedSnippet = createHighlightedParts(snippetText, pattern);
 
     if (highlightedSnippet.length > 0) {
       results.push(highlightedSnippet);
@@ -138,6 +168,40 @@ export function extractHitSnippets(
   }
 
   return results;
+}
+
+function createHighlightedParts(text: string, pattern: string): SearchHitSnippet[] {
+  const parts: SearchHitSnippet[] = [];
+  const matches = findAllMatches(text, pattern);
+  
+  if (matches.length === 0) {
+    return [{ text, isHighlighted: false }];
+  }
+
+  let lastIndex = 0;
+  
+  for (const match of matches) {
+    if (match.index > lastIndex) {
+      parts.push({
+        text: text.slice(lastIndex, match.index),
+        isHighlighted: false,
+      });
+    }
+    parts.push({
+      text: match.matchedText,
+      isHighlighted: true,
+    });
+    lastIndex = match.index + match.length;
+  }
+
+  if (lastIndex < text.length) {
+    parts.push({
+      text: text.slice(lastIndex),
+      isHighlighted: false,
+    });
+  }
+
+  return parts;
 }
 
 export function highlightText(
@@ -153,35 +217,8 @@ export function highlightText(
     return [{ text, isHighlighted: false }];
   }
 
-  const pattern = keywords.map(k => `(${escapeRegExp(k)})`).join("|");
-  const regex = new RegExp(pattern, "gi");
-
-  const parts: SearchHitSnippet[] = [];
-  let lastIndex = 0;
-  let match;
-
-  while ((match = regex.exec(text)) !== null) {
-    if (match.index > lastIndex) {
-      parts.push({
-        text: text.slice(lastIndex, match.index),
-        isHighlighted: false,
-      });
-    }
-    parts.push({
-      text: match[0],
-      isHighlighted: true,
-    });
-    lastIndex = match.index + match[0].length;
-  }
-
-  if (lastIndex < text.length) {
-    parts.push({
-      text: text.slice(lastIndex),
-      isHighlighted: false,
-    });
-  }
-
-  return parts;
+  const pattern = buildKeywordPattern(keywords, false);
+  return createHighlightedParts(text, pattern);
 }
 
 export interface RepositorySearchContext {
@@ -206,8 +243,7 @@ export function generateRepositorySearchSnippets(
     return [];
   }
 
-  const pattern = keywords.map(k => `(${escapeRegExp(k)})`).join("|");
-  const regex = new RegExp(pattern, "gi");
+  const pattern = buildKeywordPattern(keywords, false);
 
   const fieldsToCheck: { value: string; label: string }[] = [
     { value: `${repo.orgName}/${repo.repoName}`, label: "名称" },
@@ -224,39 +260,10 @@ export function generateRepositorySearchSnippets(
   for (const field of fieldsToCheck) {
     if (!field.value) continue;
 
-    const fieldMatches: { index: number; length: number }[] = [];
-    let match;
-    
-    regex.lastIndex = 0;
-    while ((match = regex.exec(field.value)) !== null) {
-      fieldMatches.push({ index: match.index, length: match[0].length });
-    }
+    const matches = findAllMatches(field.value, pattern);
 
-    if (fieldMatches.length > 0) {
-      const snippetParts: SearchHitSnippet[] = [];
-      let lastIndex = 0;
-
-      for (const m of fieldMatches) {
-        if (m.index > lastIndex) {
-          snippetParts.push({
-            text: field.value.slice(lastIndex, m.index),
-            isHighlighted: false,
-          });
-        }
-        snippetParts.push({
-          text: field.value.slice(m.index, m.index + m.length),
-          isHighlighted: true,
-        });
-        lastIndex = m.index + m.length;
-      }
-
-      if (lastIndex < field.value.length) {
-        snippetParts.push({
-          text: field.value.slice(lastIndex),
-          isHighlighted: false,
-        });
-      }
-
+    if (matches.length > 0) {
+      const snippetParts = createHighlightedParts(field.value, pattern);
       snippets.push(snippetParts);
     }
   }
